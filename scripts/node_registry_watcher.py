@@ -63,6 +63,11 @@ DEFAULT_CADDYFILE = "Caddyfile"
 DEFAULT_UPSTREAMS_CONF = "conf/upstreams.conf"
 DEFAULT_NODE_NAMES = "Gillsystems-Main,Gillsystems-HTPC,Gillsystems-Laptop,Gillsystems-Steam-Deck"
 
+# Node Caddy itself runs on. Used ONLY as the fallback master when no node
+# reports a registry master (empty registry / no node registers itself).
+# Override with PREFERRED_MASTER.
+DEFAULT_PREFERRED_MASTER = "10.0.0.93"
+
 # Timeout for each node's /api/config/node request (seconds)
 REQUEST_TIMEOUT = 5
 
@@ -90,15 +95,62 @@ def setup_logging(log_file: Optional[str] = None) -> logging.Logger:
 # Node registry polling
 # ---------------------------------------------------------------------------
 
+def load_api_key() -> str:
+    """Resolve API_SERVER_KEY for registry auth.
+
+    Order: process env -> Hermes .env file. The NodeRegistry API was hardened
+    on 2026-08-06 to REQUIRE a Bearer token; polling without one returns 401
+    and the watcher silently treats the node as dead.
+
+    NOTE: config.yaml api_server.extra['key'] OVERRIDES the env var on the
+    serving side, so a node may run a different key than its .env advertises.
+    """
+    key = os.getenv("API_SERVER_KEY", "").strip()
+    if key:
+        return key
+
+    localappdata = os.getenv("LOCALAPPDATA", "")
+    if localappdata:
+        env_path = os.path.join(localappdata, "hermes", ".env")
+        try:
+            with open(env_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if line.startswith("API_SERVER_KEY="):
+                        return line.split("=", 1)[1].strip().strip('"').strip("'")
+        except OSError as e:
+            logger.debug("could not read %s: %s", env_path, e)
+    return ""
+
+
 def fetch_node_registry(node_ip: str, port: int, logger: logging.Logger) -> Optional[Dict[str, Any]]:
     """Poll GET /api/config/node on a single node. Returns parsed JSON or None on failure."""
     url = f"http://{node_ip}:{port}/api/config/node"
+    headers = {"Accept": "application/json"}
+    api_key = load_api_key()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     try:
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             logger.debug("NodeRegistry response from %s: %s", node_ip, json.dumps(data, indent=2))
             return data
+    except urllib.error.HTTPError as e:
+        # HTTPError subclasses URLError, so it MUST be caught first.
+        if e.code == 401:
+            logger.error(
+                "Node %s rejected our API key (401) - API_SERVER_KEY mismatch on that node",
+                node_ip,
+            )
+        elif e.code == 404:
+            logger.warning(
+                "Node %s has no /api/config/node route (404) - node registry not deployed there",
+                node_ip,
+            )
+        else:
+            logger.warning("Node %s returned HTTP %s", node_ip, e.code)
+        return None
     except urllib.error.URLError as e:
         logger.debug("Node %s unreachable: %s", node_ip, e)
         return None
